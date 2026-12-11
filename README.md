@@ -19,19 +19,19 @@ Something like dNR for fine-tuning and c-est for scale adjustment—in short, it
 
 The EmoSens-family optimizers have been succeeded by the QPOLA (QPOLARIS) optimizer.  
 If you're interested, please give QPOLA a try (it also achieves statelessness as a side effect).  
-QPOLA：[GitHub](https://github.com/muooon/QPOLA)  
+QPOLA ： https://github.com/muooon/QPOLA  
 
 ---
 
-#### Architectural Evolution via Resonant Contraction  
-We introduce an evolved version of the Transformer here  
+#### Evolving architectures through Resonance Contraction  
+Check out D-RNA, an evolved form of the Transformer, here.  
 https://github.com/muooon/DRNA  
 
-Want to customize the cosine scheduler even further?  
+#### Want to customize the cosine scheduler even further?  
 Check out the CosPar scheduler (fixed-type) here.  
 https://github.com/muooon/CosPar-Scheduler  
 
-Want to merge LoRAs or Models intuitively?  
+#### Want to merge LoRAs or Models intuitively?  
 Check out a fresh approach to merging with the CCSVD method here.  
 https://github.com/muooon/CCSVD-method  
 

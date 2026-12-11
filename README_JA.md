@@ -19,7 +19,7 @@ dNR：精密調整、c-est：スケール調整、みたいな、ようするに
 
 EmoSens系optimizer は、QPOLA(QPOLARIS) optimizer へ引き継がれました、  
 ご興味ありましたら QPOLA をぜひお使いください (副次的効果としてステートレスを達成しています)  
-QPOLA：[GitHub](https://github.com/muooon/QPOLA)  
+QPOLA ： https://github.com/muooon/QPOLA  
 
 ---
 
