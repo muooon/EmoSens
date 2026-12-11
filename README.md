@@ -13,6 +13,8 @@ emoPulse (automatic LR control) isolates the control part of the EmoSens-family 
 Detailed explanation gets tedious, so to simplify: it's a damper—like a two-stage damper.  
 Something like dNR for fine-tuning and c-est for scale adjustment—in short, it's a damping mechanism, a damper.  
 
+<img width="1000" height="350" alt="emoPulse000" src="https://github.com/user-attachments/assets/e5063d0e-483c-400e-9a00-b1b8a7f7985e" />
+
 ---
 
 The EmoSens-family optimizers have been succeeded by the QPOLA (QPOLARIS) optimizer.  

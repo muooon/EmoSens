@@ -13,6 +13,8 @@ emoPulse(自動LR制御)は、EmoSens系optimizerの制御部分を単独化し�
 これの説明を細かくいうと面倒なので単純化するとダンパーです、２段階ダンパーみたいなものです、  
 dNR：精密調整、c-est：スケール調整、みたいな、ようするに制振機構で、ダンパーです、  
 
+<img width="1000" height="350" alt="emoPulse000" src="https://github.com/user-attachments/assets/e5063d0e-483c-400e-9a00-b1b8a7f7985e" />
+
 ---
 
 EmoSens系optimizer は、QPOLA(QPOLARIS) optimizer へ引き継がれました、  
