@@ -2,9 +2,12 @@
 
  Loss-Bypass (ECC) closure-unneeded   
 - ###### emo closure capture (ECC-System)  
-- ###### emoPulse scheduler (v3.9.5 / adaptive)
+- ###### emoPulse scheduler (v3.9.6 / adaptive)  
 
 readme：[English](README.md) | [日本語](README_JA.md)  
+
+更新内容：  
+SNR比の低下(収束タイミング)を検知し自動でコサイン減衰へ移行する機能を付加 (cooldw：0.0で自動減衰)  
 
 ---
 
