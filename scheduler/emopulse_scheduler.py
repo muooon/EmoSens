@@ -3,9 +3,10 @@ import torch
 from torch.optim.lr_scheduler import _LRScheduler
 
 """
-EmoPulseScheduler v3.9.5+ (261020)
+EmoPulseScheduler v3.9.6 (261214)
 An emotion-driven dynamic scheduler that feels loss and navigates learning rates.
-
+SNR比の低下(収束タイミング)を検知し自動でコサイン減衰へ移行する機能を付加 (cooldw：0.0で自動減衰)
+Add automatic transition to cosine decay upon detecting a drop in SNR (convergence timing) (auto decay when cooldw: 0.0)
 Recommended Learning Rate(rLR) ／ 学習率推奨値 は以下です
 TF(Transformer), Unet(SD, SDXL, etc), FFT(Full-Fine-Tuneing)
 rLR |Type:LoRA/FFT| TF:1e-5, Unet:1e-4, etc...
@@ -15,9 +16,10 @@ Basically, please use the learning rate (LR) expected by the optimizer you are c
 
 # usage ／ 使い方
 # --lr_scheduler_type=scheduler.emopulse_scheduler.EmoPulse
-# --lr_scheduler_args "stopcoef=0.07" "num_warmup_steps=50" "num_cooldw_steps=0.1" "boost=2.0"
-# Note：warmup / cooldw (0: Disabled, <= 1.0: Ratio, > 1.0: Step count).
-# 備考：warmup / cooldw (0は無効、1.0以下は割合、1.0以上はstep数指定)
+# --lr_scheduler_args "num_warmup_steps=50" "num_cooldw_steps=0.1" "boost=2.0"
+# Note：warmup / cooldw (0.0: Disabled, <= 1.0: Ratio, > 1.0: Step count).
+# (auto decay when cooldw: 0.0)
+# 備考：warmup / cooldw (0.0は無効、1.0以下は割合、1.0以上はstep数指定) cooldw：0.0は自動減衰
 
 
 # ECC - emo closure capture (Loss-Bypass)
@@ -36,47 +38,46 @@ if not hasattr(torch.optim.Optimizer, "_manual_loss"):
     torch.Tensor.backward = _new_backward
     print("🚩 emo-optim success ecc system ...")
 
+
 class EmoPulse(_LRScheduler):
 
     def __init__(self, optimizer,
-                 stopcoef=0.04,
                  boost: float = 1.0,
-                 notify: bool = True,
                  num_warmup_steps = 30,
-                 num_cooldw_steps = 0.1,
+                 num_cooldw_steps = 0.0,
                  num_training_steps: int = 0,
                  last_epoch: int = -1):
- 
+
         # オプティマイザの param_groups から初期学習率を自動取得する
         initial_lr = optimizer.param_groups[0].get('lr', 1.0)
         self._init_lr = initial_lr
-        self.notify = notify         # 収束・安定の通知切替
-        self.should_stop = False     # 停止フラグの初期化
-        self.stopcoef = stopcoef     # 収束目標値(ユーザー指定可)
         self.base_scale = initial_lr # optimizer指定LR
         self.boost = boost           # 拡張倍率(LoRA等は10.0倍化可)
         self.num_training_steps = num_training_steps # 総step数 (自動取得)
 
-        # ウォームアップステップ数 (0は無効、1.0以下は割合、1.0超はステップ数)
+        # ウォームアップステップ数 (0.0は無効、1.0以下は割合、1.0超はステップ数)
         if 0.0 < num_warmup_steps <= 1.0 and num_training_steps > 0:
             self.num_warmup_steps = int(num_warmup_steps * num_training_steps)
         else:
             self.num_warmup_steps = int(num_warmup_steps)
 
-        # クールダウンステップ数 (0は無効、1.0以下は割合、1.0超はステップ数)
+        # クールダウンステップ数 (0.0は自動減衰、1.0以下は割合、1.0超はステップ数)
         if 0.0 < num_cooldw_steps <= 1.0 and num_training_steps > 0:
             self.num_cooldw_steps = int(num_cooldw_steps * num_training_steps)
         else:
             self.num_cooldw_steps = int(num_cooldw_steps)
 
         # 基準値と最低値
-        self.emoScope, self.min_lim = 1.0, 1e-8        
+        self.emoScope, self.min_lim = 1.0, 1e-8
         # 上限値スライド／小さい場合(例：1e-5以下など)でも上限を適切に設定
         lim_boost = boost  # 拡張倍率(LoRA等は10.0倍化可) 固定３倍化ではなく任意値へ
         self.base_max_lim = max(min(initial_lr * lim_boost, 3e-3), 3e-8)
         self.max_lim = self.base_max_lim
         # 履歴初期化
         self.dNR_hist, self.noise_est, self.d_est, self.c_est = 1.0, 1.0, 0.02, 0.0
+        # 自動減衰の開始ステップ(None = 未開始)
+        self.auto_decay_start = None
+        self.auto_decay_len = None
 
         # スケジューラ独自の状態保持用辞書
         self.state = {}
@@ -100,11 +101,11 @@ class EmoPulse(_LRScheduler):
                 'd_est': self.d_est,
                 'c_est': self.c_est,
                 'boost': self.boost,
-                'should_stop': self.should_stop,
-                'stopcoef': self.stopcoef,
                 'num_warmup_steps': self.num_warmup_steps,
                 'num_cooldw_steps': self.num_cooldw_steps,
                 'num_training_steps': self.num_training_steps,
+                'auto_decay_start': self.auto_decay_start,
+                'auto_decay_len': self.auto_decay_len,
             },
             'scheduler_state': self.state
         }
@@ -118,11 +119,27 @@ class EmoPulse(_LRScheduler):
             self.d_est = emo_internal.get('d_est', 0.02)
             self.c_est = emo_internal.get('c_est', 0.0)
             self.boost = emo_internal.get('boost', self.boost)
-            self.should_stop = emo_internal.get('should_stop', False)
-            self.stopcoef = emo_internal.get('stopcoef', self.stopcoef)
             self.num_warmup_steps = emo_internal.get('num_warmup_steps', self.num_warmup_steps)
             self.num_cooldw_steps = emo_internal.get('num_cooldw_steps', self.num_cooldw_steps)
-            self.num_training_steps = emo_internal.get('num_training_steps', self.num_training_steps)
+            self.auto_decay_start = emo_internal.get('auto_decay_start', self.auto_decay_start)
+
+            # 再開時に総ステップ数が変更されていた場合は、新しい総ステップ数を優先して減衰長を再計算
+            saved_total = emo_internal.get('num_training_steps', self.num_training_steps)
+            if self.num_training_steps <= 0:
+                self.num_training_steps = saved_total
+
+            if self.auto_decay_start is not None:
+                if self.num_training_steps > self.auto_decay_start:
+                    self.auto_decay_len = max(self.num_training_steps - self.auto_decay_start, 1)
+                else:
+                    self.auto_decay_len = emo_internal.get('auto_decay_len', self.auto_decay_len)
+            else:
+                self.auto_decay_len = emo_internal.get('auto_decay_len', self.auto_decay_len)
+
+            # base_scale / boost に合わせて上限キャップも再同期
+            self.base_max_lim = max(min(self.base_scale * self.boost, 3e-3), 3e-8)
+            self.max_lim = self.base_max_lim
+
         self.state = state_dict.get('scheduler_state', {})
 
     def get_last_lr(self):
@@ -162,14 +179,14 @@ class EmoPulse(_LRScheduler):
             loss_val = getattr(torch.optim.Optimizer, '_manual_loss', 0.0)
 
         # ステップ数のトラッキング
-        step_count = self.state.get('step', 0)
-        self.state['step'] = step_count + 1
+        step_count = self.state.get('step', 0) + 1
+        self.state['step'] = step_count
 
         # loss-ema 正確化のウォームアップ（num_warmup_steps に統合）
         warmup_factor = min(step_count / max(self.num_warmup_steps, 1), 1.0)
         self.emoScope = warmup_factor
 
-        # クールダウン期間の判定と max_lim のコサイン減衰処理
+        # クールダウン期間の判定と max_lim の cos 減衰処理
         self.max_lim = self.base_max_lim
         if self.num_cooldw_steps > 0 and self.num_training_steps > 0:
             cooldw_start_step = max(0, self.num_training_steps - self.num_cooldw_steps)
@@ -209,17 +226,30 @@ class EmoPulse(_LRScheduler):
                                  self.max_lim), self.min_lim))
         # --- End emoPulse 機構 ---
 
+        # 早期停止信号を拡大して「早期自動減衰」へ置換(num_cooldw_steps 未指定時)
+        self.stop_base = self.d_est - self.noise_est
+        past_initial_drop = ema['long'] >= ema['medium']
+        trend_buried = abs(self.c_est) <= noise
+
+        if self.num_cooldw_steps <= 0 and step_count >= self.num_warmup_steps:
+            if self.auto_decay_start is None:
+                # 元の stop_base >= 0.3 よりも手前・広めの領域で着地減衰を開始
+                #(安定度がノイズを上回り、トレンドが揺れに埋もれ、序盤の下降を抜けた状態)
+                if past_initial_drop and self.stop_base > 0.0 and trend_buried:
+                    self.auto_decay_start = step_count
+                    if self.num_training_steps > step_count:
+                        self.auto_decay_len = max(self.num_training_steps - step_count, 1)
+                    else:
+                        self.auto_decay_len = max(step_count // 2, 1)
+
+            if self.auto_decay_start is not None:
+                progress = (step_count - self.auto_decay_start) / max(1, self.auto_decay_len or 1)
+                progress = min(max(progress, 0.0), 1.0)
+                cosine_factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+                emoPulse = float(max(min(emoPulse * cosine_factor, self.max_lim), self.min_lim))
+
         # 紐付けられたオプティマイザの学習率をすべて上書き更新
         for group in self.optimizer.param_groups:
             group['lr'] = emoPulse
-
-        # 早期停止 (収束予兆) 判定
-        self.stop_base = self.d_est - self.noise_est
-        if self.stop_base >= 0.3 and scale_base_m <= self.stopcoef:
-            self.should_stop = True
-            if self.notify:
-                print(f"✨[READY TO STOP]✨")
-        else:
-            self.should_stop = False
 
         return emoPulse
