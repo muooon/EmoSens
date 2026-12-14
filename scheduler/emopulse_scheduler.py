@@ -5,7 +5,7 @@ from torch.optim.lr_scheduler import _LRScheduler
 """
 EmoPulseScheduler v3.9.6 (261214)
 An emotion-driven dynamic scheduler that feels loss and navigates learning rates.
-SNR比の低下(収束タイミング)を検知し自動でコサイン減衰へ移行する機能を付加 (cooldw：0.0で自動減衰)
+S/N比の低下(収束タイミング)を検知し自動減衰へ移行する機能を付加 (cooldw：0.0で自動減衰)
 Add automatic transition to cosine decay upon detecting a drop in SNR (convergence timing) (auto decay when cooldw: 0.0)
 Recommended Learning Rate(rLR) ／ 学習率推奨値 は以下です
 TF(Transformer), Unet(SD, SDXL, etc), FFT(Full-Fine-Tuneing)
