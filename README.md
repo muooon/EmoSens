@@ -2,12 +2,13 @@
 
  Loss-Bypass (ECC) closure-unneeded   
 - ###### emo closure capture (ECC-System)  
-- ###### emoPulse scheduler (v3.9.6 / adaptive)  
+- ###### emoPulse scheduler (v3.9.6+ / adaptive)  
 
 readme：[English](README.md) | [日本語](README_JA.md)  
 
 update:  
-Add automatic transition to cosine decay upon detecting a drop in SNR (convergence timing) (auto decay when cooldw: 0.0)  
+Add automatic transition to inverse-cosine decay upon detecting a drop in SNR (auto decay when cooldw: 0.0)  
+Add an outlier-filtering damper mechanism to loss-based convergence detection, improving the reliability of automatic decay.  
 
 ---
 

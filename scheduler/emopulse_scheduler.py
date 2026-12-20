@@ -1,12 +1,15 @@
 import math
+import statistics
 import torch
 from torch.optim.lr_scheduler import _LRScheduler
 
 """
-EmoPulseScheduler v3.9.6 (261214)
+EmoPulseScheduler v3.9.6+ (261220) (MAD Outlier Filter + Auto Inv-Cosine Decay)
 An emotion-driven dynamic scheduler that feels loss and navigates learning rates.
-S/N比の低下(収束タイミング)を検知し自動減衰へ移行する機能を付加 (cooldw：0.0で自動減衰)
-Add automatic transition to cosine decay upon detecting a drop in SNR (convergence timing) (auto decay when cooldw: 0.0)
+S/N比の低下(収束タイミング)を検知し自動減衰(逆Cosine)へ移行する機能を付加 (cooldw：0.0で自動減衰)
+lossによる収束検知にも外れ値を除外するダンパー制振装置を付加 (自動減衰の信頼性を向上させた)
+Add automatic transition to inverse-cosine decay upon detecting a drop in SNR (auto decay when cooldw: 0.0)
+Add an outlier-filtering damper mechanism to loss-based convergence detection (improving the reliability of automatic decay)
 Recommended Learning Rate(rLR) ／ 学習率推奨値 は以下です
 TF(Transformer), Unet(SD, SDXL, etc), FFT(Full-Fine-Tuneing)
 rLR |Type:LoRA/FFT| TF:1e-5, Unet:1e-4, etc...
@@ -16,10 +19,9 @@ Basically, please use the learning rate (LR) expected by the optimizer you are c
 
 # usage ／ 使い方
 # --lr_scheduler_type=scheduler.emopulse_scheduler.EmoPulse
-# --lr_scheduler_args "num_warmup_steps=50" "num_cooldw_steps=0.1" "boost=2.0"
-# Note：warmup / cooldw (0.0: Disabled, <= 1.0: Ratio, > 1.0: Step count).
-# (auto decay when cooldw: 0.0)
-# 備考：warmup / cooldw (0.0は無効、1.0以下は割合、1.0以上はstep数指定) cooldw：0.0は自動減衰
+# --lr_scheduler_args "num_warmup_steps=50" "num_cooldw_steps=0.0" "boost=1.0"
+# Note：warmup / cooldw (0.0: Auto Inv-Cosine Decay, <= 1.0: Ratio Cos Decay, > 1.0: Step count Cos Decay).
+# 備考：warmup / cooldw (0.0は自動逆Cos減衰、1.0以下は割合、1.0以上はstep数)
 
 
 # ECC - emo closure capture (Loss-Bypass)
@@ -61,7 +63,7 @@ class EmoPulse(_LRScheduler):
         else:
             self.num_warmup_steps = int(num_warmup_steps)
 
-        # クールダウンステップ数 (0.0は自動減衰、1.0以下は割合、1.0超はステップ数)
+        # クールダウンステップ数 (0.0は自動逆Cos減衰、1.0以下は割合、1.0超はステップ数)
         if 0.0 < num_cooldw_steps <= 1.0 and num_training_steps > 0:
             self.num_cooldw_steps = int(num_cooldw_steps * num_training_steps)
         else:
@@ -146,6 +148,22 @@ class EmoPulse(_LRScheduler):
         '''ログ出力用'''
         return [group['lr'] for group in self.optimizer.param_groups]
 
+    def _filter_outlier_loss(self, raw_loss, window_size=20):
+        '''直近20stepのMAD(中央値絶対偏差)を用いてタイムステップ抽選の極端な外れ値をクリップする'''
+        hist = self.state.setdefault('loss_hist', [])
+        hist.append(float(raw_loss))
+        if len(hist) > window_size:
+            del hist[0]
+
+        if len(hist) < 5:
+            return float(raw_loss)
+
+        med = statistics.median(hist)
+        mad = statistics.median(abs(x - med) for x in hist) + 1e-8
+        low = med - 1.5 * mad
+        high = med + 1.5 * mad
+        return float(min(max(raw_loss, low), high))
+
     def _update_ema(self, loss_val):
         ema = self.state.setdefault('ema', {})
         ema['short'] = 0.3 * loss_val + 0.7 * ema.get('short', loss_val)
@@ -178,6 +196,9 @@ class EmoPulse(_LRScheduler):
         if loss_val is None:
             loss_val = getattr(torch.optim.Optimizer, '_manual_loss', 0.0)
 
+        # MAD外れ値クリップでタイムステップ抽選由来の突発ノイズを丸める
+        filtered_loss = self._filter_outlier_loss(loss_val)
+
         # ステップ数のトラッキング
         step_count = self.state.get('step', 0) + 1
         self.state['step'] = step_count
@@ -186,7 +207,7 @@ class EmoPulse(_LRScheduler):
         warmup_factor = min(step_count / max(self.num_warmup_steps, 1), 1.0)
         self.emoScope = warmup_factor
 
-        # クールダウン期間の判定と max_lim の cos 減衰処理
+        # 手動クールダウン指定時は従来の通常cos減衰を維持
         self.max_lim = self.base_max_lim
         if self.num_cooldw_steps > 0 and self.num_training_steps > 0:
             cooldw_start_step = max(0, self.num_training_steps - self.num_cooldw_steps)
@@ -196,8 +217,8 @@ class EmoPulse(_LRScheduler):
                 cosine_factor = 0.5 * (1.0 + math.cos(math.pi * progress))
                 self.max_lim = float(max(self.base_max_lim * cosine_factor, self.min_lim))
 
-        # EMA更新・スカラー生成
-        ema = self._update_ema(loss_val)
+        # EMA更新･スカラー生成(外れ値フィルタ済みのLossを使う)
+        ema = self._update_ema(filtered_loss)
         scalar, scale_base_m = self._compute_scalar(ema)
         trust = math.copysign((1.0 - abs(scalar)), scalar)
 
@@ -224,17 +245,16 @@ class EmoPulse(_LRScheduler):
         # 最終学習率の実効値決定
         emoPulse = float(max(min(self.dNR_hist * (emoChain * self.emoScope),
                                  self.max_lim), self.min_lim))
+
         # --- End emoPulse 機構 ---
 
-        # 早期停止信号を拡大して「早期自動減衰」へ置換(num_cooldw_steps 未指定時)
+        # 自動減衰モード時は逆Cos減衰(inv_cosine)で軟着陸させる
         self.stop_base = self.d_est - self.noise_est
         past_initial_drop = ema['long'] >= ema['medium']
         trend_buried = abs(self.c_est) <= noise
 
         if self.num_cooldw_steps <= 0 and step_count >= self.num_warmup_steps:
             if self.auto_decay_start is None:
-                # 元の stop_base >= 0.3 よりも手前・広めの領域で着地減衰を開始
-                #(安定度がノイズを上回り、トレンドが揺れに埋もれ、序盤の下降を抜けた状態)
                 if past_initial_drop and self.stop_base > 0.0 and trend_buried:
                     self.auto_decay_start = step_count
                     if self.num_training_steps > step_count:
@@ -245,8 +265,9 @@ class EmoPulse(_LRScheduler):
             if self.auto_decay_start is not None:
                 progress = (step_count - self.auto_decay_start) / max(1, self.auto_decay_len or 1)
                 progress = min(max(progress, 0.0), 1.0)
-                cosine_factor = 0.5 * (1.0 + math.cos(math.pi * progress))
-                emoPulse = float(max(min(emoPulse * cosine_factor, self.max_lim), self.min_lim))
+                # 逆Cos減衰：検知直後に安全圏へ落とし後半は低LRで馴染ませる
+                inv_cosine_factor = 1.0 - math.sin(0.5 * math.pi * progress)
+                emoPulse = float(max(min(emoPulse * inv_cosine_factor, self.max_lim), self.min_lim))
 
         # 紐付けられたオプティマイザの学習率をすべて上書き更新
         for group in self.optimizer.param_groups:
