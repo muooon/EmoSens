@@ -2,13 +2,14 @@
 
  Loss-Bypass (ECC) closure-unneeded   
 - ###### emo closure capture (ECC-System)  
-- ###### emoPulse scheduler (v3.9.6+ / adaptive)  
+- ###### emoPulse scheduler (v5.0.0 / adaptive)  
 
 readme：[English](README.md) | [日本語](README_JA.md)  
 
-update:  
-Add automatic transition to inverse-cosine decay upon detecting a drop in SNR (auto decay when cooldw: 0.0)  
-Add an outlier-filtering damper mechanism to loss-based convergence detection, improving the reliability of automatic decay.  
+Update:  
+Rewrote the codebase; removed legacy settings and improved accuracy.  
+Added standard LRScheduler compatibility and per-layer learning rates (per-param_group base LR and min/max bounds).  
+Added self-referencing auto-tuning to loss-based convergence detection for more reliable auto-decay.  
 
 ---
 
@@ -16,6 +17,11 @@ emoPulse is a dynamic scheduler; it judges the training state from the loss valu
 emoPulse (automatic LR control) isolates the control part of the EmoSens-family optimizer into a standalone module.  
 Detailed explanation gets tedious, so to simplify: it's a damper—like a two-stage damper.  
 Something like dNR for fine-tuning and c-est for scale adjustment—in short, it's a damping mechanism, a damper.  
+
+Features:
+Auto-decay into reverse cosine annealing when S/N ratio drops (convergence timing) (cooldw: 0.0 triggers auto-decay).  
+Outlier-filtering damper stabilization for loss-based convergence detection, improving auto-decay reliability.  
+Note: Cooldown supports standard cosine annealing during manual tuning; convergence detection helps prevent overfitting.  
 
 <img width="1000" height="350" alt="emoPulse000" src="https://github.com/user-attachments/assets/e5063d0e-483c-400e-9a00-b1b8a7f7985e" />
 
@@ -76,4 +82,4 @@ In its development, we deeply appreciate the insights of those who came before u
 
 ---
 
-emo-based is an “emotion-driven” approach not found in existing optimizers. By building each sensor around an “emotion mechanism” that differentiates multi-EMA and scalarizes it via nonlinear transformation (tanh), we enhanced overall learning stability and ensured accuracy. This performs an autonomous cycle of “observation, judgment, decision, action, memory, and reflection,” akin to a biological central nervous system. (Please take a look at the paper.)  
+emo-based is an “emotion-driven” approach not found in existing. By building each sensor around an “emotion mechanism” that differentiates multi-EMA and scalarizes it via nonlinear transformation (tanh), we enhanced overall learning stability and ensured accuracy. This performs an autonomous cycle of “observation, judgment, decision, action, memory, and reflection,” akin to a biological central nervous system. (Please take a look at the paper.)  
