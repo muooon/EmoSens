@@ -4,21 +4,23 @@ import torch
 from torch.optim.lr_scheduler import LRScheduler
 
 """
-EmoPulseScheduler v5.0.0 (261222) (MAD Outlier Filter + Auto Inv-Cosine Decay)
+EmoPulseScheduler v5.0.1 (261225) (MAD Outlier Filter + Auto Inv-Cosine Decay)
 An emotion-driven dynamic scheduler that feels loss and navigates learning rates.
 S/N比の低下(収束タイミング)を検知し自動減衰(逆Cosine)へ移行する機能を付加 (cooldw：0.0で自動減衰)
 lossによる収束検知に外れ値を除外するダンパー制振装置と自己参照自動調整を付加 (自動減衰の信頼性を向上させた)
 標準 LRScheduler 互換化と層別学習率に対応 (各 param_group 基準LR･上下限保護)
+自動減衰(逆Cosine)を完了するステップ数をユーザー指定値で設定する機能を付加 (auto_decay／無効：0.0)
 Add automatic transition to inverse-cosine decay upon detecting a drop in SNR (auto decay when cooldw: 0.0)
 Add an outlier-filtering damper mechanism to loss-based convergence detection (improving the reliability of automatic decay)
 Added standard LRScheduler compatibility and support for per-layer learning rates (with base LR and min/max clamping per param_group).
+Added support for a user-specified step count to complete automatic decay (inverse cosine) (auto_decay / disabled:0.0).
 基本的に組み合わせる optimizer の期待するLR値を使ってください
 Basically, please use the learning rate (LR) expected by the optimizer you are combining it with.
 """
 
 # usage ／ 使い方
 # --lr_scheduler_type=scheduler.emopulse_scheduler.EmoPulse
-# --lr_scheduler_args "num_warmup_steps=30" "num_cooldw_steps=0.0"
+# --lr_scheduler_args "num_warmup_steps=30" "num_cooldw_steps=0.0" "auto_decay=0.5"
 # Note：warmup / cooldw (0.0: Auto Inv-Cosine Decay, <= 1.0: Ratio Cos Decay, > 1.0: Step count Cos Decay).
 # 備考：warmup / cooldw (0.0は自動逆Cos減衰、1.0以下は割合、1.0以上はstep数)
 
@@ -81,6 +83,7 @@ class EmoPulse(LRScheduler):
                  num_warmup_steps=30,
                  num_cooldw_steps=0.0,
                  num_training_steps: int = 0,
+                 auto_decay: float = 0.5,
                  last_epoch: int = -1):
 
         _install_emo_ecc()
@@ -89,10 +92,11 @@ class EmoPulse(LRScheduler):
         initial_lr = float(optimizer.param_groups[0].get('lr', 1.0)) if optimizer.param_groups else 1.0
         self._init_lr = initial_lr
         self.base_scale = initial_lr  # 代表層の基準LR(optimizer指定LR)
-        self.group_base_scales = [
-            float(group.get('lr', initial_lr)) for group in optimizer.param_groups
-        ]
-        self.num_training_steps = num_training_steps  # 総step数 (自動取得)
+        self.group_base_scales = [float(group.get('lr', initial_lr)) for group in optimizer.param_groups]
+        # 総step数 (自動取得)
+        self.num_training_steps = num_training_steps
+        # 収束検知stepに対する減衰長倍率(既定: 0.5) ※ トイモデルでは2.0程度が基準値
+        self.auto_decay = (0.0 if auto_decay is None else float(auto_decay)) 
 
         # ウォームアップステップ数 (0.0は無効、1.0以下は割合、1.0超はステップ数)
         if 0.0 < num_warmup_steps <= 1.0 and num_training_steps > 0:
@@ -117,9 +121,10 @@ class EmoPulse(LRScheduler):
         self.last_emo_pulse = float(max(min(initial_lr, self.base_max_lim), self.min_lim))
         # 履歴初期化
         self.dNR_hist, self.noise_est, self.d_est, self.c_est = 1.0, 1.0, 0.02, 0.0
-        # 自動減衰の開始ステップ(None = 未開始)
+        # 自動減衰の開始ステップ(None = 未開始)と減衰長・完了予定ステップ
         self.auto_decay_start = None
         self.auto_decay_len = None
+        self.auto_decay_end = None
 
         # スケジューラ独自の状態保持用辞書
         self.state = {}
@@ -155,6 +160,28 @@ class EmoPulse(LRScheduler):
 
         if self.last_epoch > 0:
             self.state['step'] = self.last_epoch
+
+    def _calc_auto_decay_len(self, start_step: int) -> int:
+      """検知ステップ(start_step)から減衰ステップ数を算出する。
+
+      auto_decay が 0.0 以下(または None)の場合は倍率指定なしとして従来の残りステップ計算を使う。
+      """
+      has_remaining = self.num_training_steps > start_step
+      scale = (
+          float(self.auto_decay)
+          if self.auto_decay is not None
+          else 0.0
+      )
+
+      if scale <= 0.0:
+        if has_remaining:
+          return max(self.num_training_steps - start_step, 1)
+        return max(start_step // 2, 1)
+
+      decay_len = max(int(round(start_step * scale)), 1)
+      if has_remaining:
+        decay_len = max(min(decay_len, self.num_training_steps - start_step), 1)
+      return decay_len
 
     def _group_bounds(self, base_lr: float) -> tuple[float, float]:
         """各層の基準LRを実質上限ベース(減衰連動)とし、絶対下限･絶対上限で保護する"""
@@ -196,8 +223,10 @@ class EmoPulse(LRScheduler):
                 'num_warmup_steps': self.num_warmup_steps,
                 'num_cooldw_steps': self.num_cooldw_steps,
                 'num_training_steps': self.num_training_steps,
+                'auto_decay': self.auto_decay,
                 'auto_decay_start': self.auto_decay_start,
                 'auto_decay_len': self.auto_decay_len,
+                'auto_decay_end': self.auto_decay_end,
                 'decay_factor': self.decay_factor,
                 'stop_base': self.stop_base,
                 'last_emo_pulse': self.last_emo_pulse,
@@ -228,10 +257,9 @@ class EmoPulse(LRScheduler):
             self.c_est = emo_internal.get('c_est', 0.0)
             self.num_warmup_steps = emo_internal.get('num_warmup_steps', self.num_warmup_steps)
             self.num_cooldw_steps = emo_internal.get('num_cooldw_steps', self.num_cooldw_steps)
+            raw_scale = emo_internal.get('auto_decay', self.auto_decay)
+            self.auto_decay = 0.0 if raw_scale is None else float(raw_scale)
             self.auto_decay_start = emo_internal.get('auto_decay_start', self.auto_decay_start)
-            self.decay_factor = emo_internal.get('decay_factor', 1.0)
-            self.stop_base = emo_internal.get('stop_base', self.stop_base)
-            self.last_emo_pulse = float(emo_internal.get('last_emo_pulse', self.last_emo_pulse))
 
             # 再開時に総ステップ数が変更されていた場合は、新しい総ステップ数を優先して減衰長を再計算
             saved_total = emo_internal.get('num_training_steps', self.num_training_steps)
@@ -239,12 +267,35 @@ class EmoPulse(LRScheduler):
                 self.num_training_steps = saved_total
 
             if self.auto_decay_start is not None:
-                if self.num_training_steps > self.auto_decay_start:
-                    self.auto_decay_len = max(self.num_training_steps - self.auto_decay_start, 1)
-                else:
-                    self.auto_decay_len = emo_internal.get('auto_decay_len', self.auto_decay_len)
+              saved_len = emo_internal.get('auto_decay_len', None)
+              saved_end = emo_internal.get('auto_decay_end', None)
+
+              if saved_len is not None:
+                self.auto_decay_len = max(int(saved_len), 1)
+                self.auto_decay_end = (
+                    int(saved_end)
+                    if saved_end is not None
+                    else self.auto_decay_start + self.auto_decay_len
+                )
+              elif saved_end is not None:
+                self.auto_decay_end = max(
+                    int(saved_end), self.auto_decay_start + 1
+                )
+                self.auto_decay_len = self.auto_decay_end - self.auto_decay_start
+              else:
+                self.auto_decay_len = self._calc_auto_decay_len(
+                    self.auto_decay_start
+                )
+                self.auto_decay_end = self.auto_decay_start + self.auto_decay_len
             else:
-                self.auto_decay_len = emo_internal.get('auto_decay_len', self.auto_decay_len)
+              self.auto_decay_len = emo_internal.get(
+                  'auto_decay_len', self.auto_decay_len
+              )
+              self.auto_decay_end = emo_internal.get('auto_decay_end', None)
+
+            self.decay_factor = emo_internal.get('decay_factor', 1.0)
+            self.stop_base = emo_internal.get('stop_base', self.stop_base)
+            self.last_emo_pulse = float(emo_internal.get('last_emo_pulse', self.last_emo_pulse))
 
             # base_scale に合わせて代表層の上限キャップも再同期
             self.base_max_lim = max(min(self.base_scale, self.hard_max_lim), self.min_lim)
@@ -339,8 +390,8 @@ class EmoPulse(LRScheduler):
         return ema
 
     def _compute_scalar(self, ema):
-        scale_base_l = max(ema['long'], 1e-5)
-        scale_base_m = max(ema['medium'], 1e-5)
+        scale_base_l = max(ema['long'], 1e-6)
+        scale_base_m = max(ema['medium'], 1e-6)
 
         # 中期と長期の相対的な乖離
         rel_ml = abs(ema['long'] - ema['medium']) / scale_base_l
@@ -384,13 +435,12 @@ class EmoPulse(LRScheduler):
                 if self.auto_decay_start is None:
                     if past_initial_drop and self.stop_base > 0.0 and trend_buried:
                         self.auto_decay_start = step_count
-                        if self.num_training_steps > step_count:
-                            self.auto_decay_len = max(self.num_training_steps - step_count, 1)
-                        else:
-                            self.auto_decay_len = max(step_count // 2, 1)
+                        self.auto_decay_len = self._calc_auto_decay_len(step_count)
+                        self.auto_decay_end = self.auto_decay_start + self.auto_decay_len
 
                 if self.auto_decay_start is not None:
-                    progress = (step_count - self.auto_decay_start) / max(1, self.auto_decay_len or 1)
+                    decay_len = max(1, self.auto_decay_len or self._calc_auto_decay_len(self.auto_decay_start))
+                    progress = (step_count - self.auto_decay_start) / decay_len
                     progress = min(max(progress, 0.0), 1.0)
                     # 逆Cos減衰：検知直後に安全圏へ落とし後半は低LRで馴染ませる
                     decay_factor = 1.0 - math.sin(0.5 * math.pi * progress)
